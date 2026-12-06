@@ -369,6 +369,7 @@ body{max-width:100vw;overflow-x:hidden!important}
     </div>
   </div>
   <div id="hdrStats" style="display:flex;gap:16px;align-items:center"></div>
+<span id="ctgSessionBadge" style="margin-right:10px"></span>
 <button id="logoutBtn" onclick="doLogout()" style="display:none;align-items:center;gap:6px;background:rgba(227,6,19,.15);border:1px solid rgba(227,6,19,.4);border-radius:8px;color:#E30613;padding:6px 14px;font-size:12px;font-weight:600;cursor:pointer;">&#x1F6AA; Logout</button></header>
 
 <!-- SYNC BAR -->
@@ -1220,6 +1221,77 @@ function notify(msg,err){
 function closeModal(id){ const m=document.getElementById(id); if(m) m.classList.remove('open'); }
 function openModalById(id){ const m=document.getElementById(id); if(m) m.classList.add('open'); }
 function sanitize(o){ return JSON.parse(JSON.stringify(o,(k,v)=>v===undefined?null:v)); }
+
+// ══════════════════════════════════════════════════════════════
+// Build-71 — লগইন সেশন টিকিয়ে রাখা
+// সমস্যা ছিল: Firebase-এর refresh token থাকে IndexedDB-তে
+// (firebaseLocalStorageDb)। ব্রাউজার ওই storage-কে "evictable" ধরলে
+// যেকোনো সময় মুছে দিতে পারে — তখন লগআউট হয়ে যায়। এবং একই কারণেই
+// ১৫ অক্টোবরে ctgexp_v1 (expense) মুছে গিয়েছিল।
+// সমাধান: navigator.storage.persist() — ব্রাউজারকে বলা "এই সাইটের
+// ডেটা নিজে থেকে মুছে ফেলো না"। Chrome প্রম্পট ছাড়াই grant করে।
+// ══════════════════════════════════════════════════════════════
+var PERSIST_KEY = 'ctg_persist_v1';
+
+function ctgPersistState(){
+  try{ return JSON.parse(localStorage.getItem(PERSIST_KEY) || '{}'); }
+  catch(e){ return {}; }
+}
+function ctgSavePersistState(s){
+  try{ localStorage.setItem(PERSIST_KEY, JSON.stringify(s)); }catch(e){}
+}
+// ব্রাউজারের কাছে স্থায়ী storage চাওয়া। granted হলে আর নিজে থেকে মুছবে না।
+async function ctgRequestPersistentStorage(loud){
+  if(!navigator.storage || !navigator.storage.persist){
+    ctgSavePersistState({supported:false, at:Date.now()});
+    if(loud){ try{ notify('⚠️ এই ব্রাউজার স্থায়ী storage সমর্থন করে না'); }catch(e){ console.warn('persist:', e); } }
+    return {supported:false, granted:false};
+  }
+  var granted = false;
+  try{
+    granted = await navigator.storage.persisted();
+    if(!granted) granted = await navigator.storage.persist();
+  }catch(e){ console.warn('storage.persist:', e); }
+  ctgSavePersistState({supported:true, granted:granted, at:Date.now()});
+  try{ ctgRenderSessionBadge(); }catch(e){ console.warn('persist:', e); }
+  if(loud){
+    try{
+      notify(granted ? '\u{1F512} ডেটা ও লগইন এখন সুরক্ষিত — ব্রাউজার আর মুছবে না'
+                     : '⚠️ ব্রাউজার এখনো অনুমতি দেয়নি — অ্যাপ হিসেবে Install করুন');
+    }catch(e){ console.warn('persist:', e); }
+  }
+  return {supported:true, granted:granted};
+}
+// হেডারে ছোট একটা সংকেত — মালিক এক নজরে দেখবেন সুরক্ষিত কি না
+function ctgRenderSessionBadge(){
+  var el = document.getElementById('ctgSessionBadge');
+  if(!el) return;
+  var st = ctgPersistState();
+  var u  = (window.firebase && firebase.auth) ? firebase.auth().currentUser : null;
+  if(!u){ el.innerHTML = ''; return; }
+  var ok = !!st.granted;
+  var since = '';
+  try{
+    var t = u.metadata && u.metadata.lastSignInTime ? new Date(u.metadata.lastSignInTime) : null;
+    if(t){
+      var d = Math.floor((Date.now() - t.getTime()) / 86400000);
+      since = d <= 0 ? 'আজ লগইন' : d + ' দিন ধরে লগইন';
+    }
+  }catch(e){}
+  el.innerHTML =
+    '<span title="' + (ok ? 'ব্রাউজার এই সাইটের ডেটা মুছবে না — লগইন টিকে থাকবে'
+                          : 'ব্রাউজার যেকোনো সময় ডেটা মুছতে পারে — চাপুন') + '" '
+    + 'onclick="ctgRequestPersistentStorage(true)" '
+    + 'style="cursor:pointer;display:inline-flex;align-items:center;gap:5px;font-size:10px;'
+    + 'padding:4px 9px;border-radius:7px;white-space:nowrap;'
+    + 'background:' + (ok ? 'rgba(16,185,129,.12)' : 'rgba(245,158,11,.14)') + ';'
+    + 'border:1px solid ' + (ok ? 'rgba(16,185,129,.35)' : 'rgba(245,158,11,.45)') + ';'
+    + 'color:' + (ok ? 'var(--green)' : 'var(--warn)') + '">'
+    + (ok ? '\u{1F512} সুরক্ষিত' : '⚠️ অরক্ষিত')
+    + (since ? '<span style="color:var(--text3)">· ' + since + '</span>' : '')
+    + '</span>';
+}
+
 
 // ── Migrate / DB ────────────────────────────────────────
 function migrate(c){
@@ -16102,7 +16174,12 @@ function renderStockWASection(){
     var btn = document.getElementById('loginBtn');
     if (!email || !pass) { errEl.textContent = '\u26A0\uFE0F Email \u0993 Password \u09A6\u09BF\u09A8'; return; }
     btn.textContent = '\u23F3 Logging in...'; btn.disabled = true; errEl.textContent = '';
-    auth.signInWithEmailAndPassword(email, pass)
+    // Build-71: সেশন ব্রাউজার বন্ধ করলেও টিকে থাকবে। ডিফল্টও LOCAL, তবু
+    // স্পষ্ট করে লেখা — ভবিষ্যতে SDK-র ডিফল্ট বদলালেও যেন না ভাঙে।
+    var _p = firebase.auth.Auth.Persistence.LOCAL;
+    auth.setPersistence(_p)
+      .catch(function(e){ console.warn('setPersistence:', e); })
+      .then(function(){ return auth.signInWithEmailAndPassword(email, pass); })
       .catch(function(e) {
         btn.textContent = '\uD83D\uDD10 Login'; btn.disabled = false;
         if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
@@ -16122,7 +16199,7 @@ function renderStockWASection(){
   });
 
   // Logout
-  window.doLogout = function() { auth.signOut(); };
+  window.doLogout = function() { auth.signOut().then(function(){ try{ ctgRenderSessionBadge(); }catch(e){} }); };
 
   // Apply role UI
   function applyRoleUI(role) {
@@ -16213,6 +16290,10 @@ function renderStockWASection(){
     var logoutBtn = document.getElementById('logoutBtn');
     if (user && !user.isAnonymous) {
       if (overlay) overlay.style.display = 'none';
+      // Build-71: ব্রাউজারকে বলি এই সাইটের ডেটা নিজে থেকে মুছো না।
+      // না বললে refresh token (IndexedDB) যেকোনো সময় উধাও → বারবার লগইন।
+      try{ ctgRequestPersistentStorage(false); }catch(e){ console.warn('persist:', e); }
+      try{ ctgRenderSessionBadge(); }catch(e){}
       db.collection('users').doc(user.uid).get().then(function(doc) {
         var role = (doc.exists && doc.data().role) ? doc.data().role : 'staff';
         applyRoleUI(role);
