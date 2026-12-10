@@ -370,6 +370,7 @@ body{max-width:100vw;overflow-x:hidden!important}
   </div>
   <div id="hdrStats" style="display:flex;gap:16px;align-items:center"></div>
 <span id="ctgSessionBadge" style="margin-right:10px"></span>
+<button id="pinBtn" onclick="pinOpenSet()" title="PIN সেট বা বদলান" style="display:none;align-items:center;gap:5px;background:rgba(15,23,42,.05);border:1px solid #E5E7EB;border-radius:8px;color:#6B7280;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer;margin-right:8px">&#x1F511; PIN</button>
 <button id="logoutBtn" onclick="doLogout()" style="display:none;align-items:center;gap:6px;background:rgba(227,6,19,.15);border:1px solid rgba(227,6,19,.4);border-radius:8px;color:#E30613;padding:6px 14px;font-size:12px;font-weight:600;cursor:pointer;">&#x1F6AA; Logout</button></header>
 
 <!-- SYNC BAR -->
@@ -1231,6 +1232,93 @@ function sanitize(o){ return JSON.parse(JSON.stringify(o,(k,v)=>v===undefined?nu
 // সমাধান: navigator.storage.persist() — ব্রাউজারকে বলা "এই সাইটের
 // ডেটা নিজে থেকে মুছে ফেলো না"। Chrome প্রম্পট ছাড়াই grant করে।
 // ══════════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════════
+// Build-72 — PIN দিয়ে দ্রুত আনলক
+// কাজ করে এভাবে: একটা ডিভাইসে প্রথমবার Email+Password দিয়ে ঢুকতে হবে।
+// তারপর PIN সেট করলে ওই ডিভাইসে আর পাসওয়ার্ড লাগবে না — শুধু PIN।
+// PIN নিজে Firebase-এ ঢোকায় না; সেশন আগেই আছে, PIN শুধু পর্দা খোলে।
+// তাই PIN কখনো সার্ভারে যায় না, আর কোডে পাসওয়ার্ড বসাতেও হয় না।
+// PIN সংরক্ষণ হয় salted PBKDF2 hash হিসেবে — মূল সংখ্যাটা কোথাও থাকে না।
+// ══════════════════════════════════════════════════════════════
+var PIN_KEY      = 'ctg_pin_v1';
+var PIN_ITER     = 150000;   // PBKDF2 রাউন্ড — অনুমান করা ব্যয়বহুল করতে
+var PIN_MAX_FAIL = 5;        // এতবার ভুল হলে সেশন বাতিল, পুরো লগইন লাগবে
+
+function pinState(){
+  try{ return JSON.parse(localStorage.getItem(PIN_KEY) || '{}') || {}; }
+  catch(e){ return {}; }
+}
+function pinSave(s){
+  try{ localStorage.setItem(PIN_KEY, JSON.stringify(s)); }
+  catch(e){ console.warn('pin save:', e); }
+}
+function pinIsSet(){ var s = pinState(); return !!(s.hash && s.salt); }
+function pinB64(buf){
+  var b = new Uint8Array(buf), out = '';
+  for(var i=0;i<b.length;i++) out += String.fromCharCode(b[i]);
+  return btoa(out);
+}
+// PIN → salted hash। মূল PIN কোথাও লেখা হয় না।
+async function pinDigest(pin, saltB64, iter){
+  if(!window.crypto || !crypto.subtle) throw new Error('crypto unavailable');
+  var enc  = new TextEncoder();
+  var salt = Uint8Array.from(atob(saltB64), function(c){ return c.charCodeAt(0); });
+  var key  = await crypto.subtle.importKey('raw', enc.encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+  var bits = await crypto.subtle.deriveBits(
+    {name:'PBKDF2', salt:salt, iterations:iter||PIN_ITER, hash:'SHA-256'}, key, 256);
+  return pinB64(bits);
+}
+function pinNewSalt(){
+  var a = new Uint8Array(16);
+  crypto.getRandomValues(a);
+  return pinB64(a.buffer);
+}
+function pinValidFormat(pin){ return /^[0-9]{4,8}$/.test(String(pin||'')); }
+
+// ── PIN সেট / বদলানো ──
+async function pinSet(pin){
+  if(!pinValidFormat(pin)) return {ok:false, msg:'PIN হতে হবে ৪–৮ সংখ্যার'};
+  if(/^(\d)\1+$/.test(pin))        return {ok:false, msg:'একই সংখ্যা বারবার নয় (যেমন 1111)'};
+  if('0123456789'.indexOf(pin)>=0) return {ok:false, msg:'পরপর সংখ্যা নয় (যেমন 1234)'};
+  var u = (window.firebase && firebase.auth) ? firebase.auth().currentUser : null;
+  if(!u) return {ok:false, msg:'আগে Email ও Password দিয়ে লগইন করুন'};
+  try{
+    var salt = pinNewSalt();
+    var hash = await pinDigest(pin, salt, PIN_ITER);
+    pinSave({salt:salt, hash:hash, iter:PIN_ITER, email:u.email, setAt:Date.now(), fails:0});
+    return {ok:true};
+  }catch(e){ console.warn('pinSet:', e); return {ok:false, msg:'এই ব্রাউজারে PIN সমর্থিত নয়'}; }
+}
+function pinClear(){
+  try{ localStorage.removeItem(PIN_KEY); }catch(e){ console.warn('pin clear:', e); }
+}
+// ── PIN মেলানো ──
+async function pinVerify(pin){
+  var s = pinState();
+  if(!s.hash || !s.salt) return {ok:false, msg:'এই ডিভাইসে PIN সেট করা নেই'};
+  if(s.lockUntil && Date.now() < s.lockUntil){
+    return {ok:false, msg:'আরও ' + Math.ceil((s.lockUntil - Date.now())/1000) + ' সেকেন্ড অপেক্ষা করুন'};
+  }
+  var got;
+  try{ got = await pinDigest(pin, s.salt, s.iter || PIN_ITER); }
+  catch(e){ console.warn('pinVerify:', e); return {ok:false, msg:'যাচাই করা গেল না'}; }
+  if(got === s.hash){
+    s.fails = 0; s.lockUntil = 0; pinSave(s);
+    return {ok:true};
+  }
+  s.fails = (s.fails || 0) + 1;
+  var left = PIN_MAX_FAIL - s.fails;
+  if(left <= 0){
+    // বারবার ভুল — এই ডিভাইসের সেশন বাতিল, পুরো লগইন ছাড়া আর ঢোকা যাবে না
+    pinClear();
+    try{ firebase.auth().signOut(); }catch(e){ console.warn('pin lockout signOut:', e); }
+    return {ok:false, locked:true, msg:'৫ বার ভুল হয়েছে — নিরাপত্তার জন্য লগআউট করা হলো'};
+  }
+  s.lockUntil = Date.now() + Math.min(30000, s.fails * 3000);   // প্রতিবার দেরি বাড়ে
+  pinSave(s);
+  return {ok:false, msg:'ভুল PIN — আর ' + left + ' বার চেষ্টা করা যাবে'};
+}
+
 var PERSIST_KEY = 'ctg_persist_v1';
 
 function ctgPersistState(){
@@ -16135,6 +16223,48 @@ function renderStockWASection(){
   ============================================================ -->
 
 <!-- LOGIN PAGE OVERLAY -->
+<!-- ═══ Build-72: PIN আনলক পর্দা ═══ -->
+<div id="pinOverlay" style="position:fixed;inset:0;background:#F7F8FA;z-index:10000;display:none;align-items:center;justify-content:center;">
+  <div style="background:#FFFFFF;border:1px solid rgba(227,6,19,0.2);border-radius:16px;padding:34px 30px;width:330px;max-width:92vw;box-shadow:0 20px 60px rgba(15,23,42,0.12);">
+    <div style="text-align:center;margin-bottom:22px;">
+      <div style="width:54px;height:54px;background:linear-gradient(135deg,#E30613,#B7050F);border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 12px;font-size:24px;box-shadow:0 0 20px rgba(227,6,19,0.35);">&#x1F511;</div>
+      <h2 style="color:#1F2937;font-size:19px;font-weight:700;margin:0 0 3px;">PIN দিন</h2>
+      <p id="pinWho" style="color:#6B7280;font-size:12px;margin:0;"></p>
+    </div>
+    <input id="pinInput" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="off"
+      placeholder="&bull;&bull;&bull;&bull;&bull;&bull;"
+      style="width:100%;box-sizing:border-box;text-align:center;letter-spacing:10px;font-size:24px;font-family:var(--fm);background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;color:#1F2937;padding:13px;outline:none;"
+      onfocus="this.style.borderColor='#E30613'" onblur="this.style.borderColor='#E5E7EB'"
+      onkeydown="if(event.key==='Enter')pinDoUnlock()" />
+    <button id="pinUnlockBtn" onclick="pinDoUnlock()" style="width:100%;margin-top:16px;background:linear-gradient(135deg,#E30613,#B7050F);color:#fff;border:none;border-radius:8px;padding:13px;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 4px 15px rgba(227,6,19,0.3);">&#x1F513; আনলক</button>
+    <p id="pinError" style="color:#E30613;font-size:12.5px;text-align:center;margin:10px 0 0;min-height:17px;"></p>
+    <div style="text-align:center;margin-top:8px">
+      <a href="javascript:void(0)" onclick="pinForgot()" style="color:#6B7280;font-size:11.5px;text-decoration:underline;cursor:pointer">PIN ভুলে গেছেন? Email দিয়ে ঢুকুন</a>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ Build-72: PIN সেট করার পর্দা ═══ -->
+<div id="pinSetOverlay" style="position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:10001;display:none;align-items:center;justify-content:center;">
+  <div style="background:#FFFFFF;border-radius:16px;padding:30px;width:340px;max-width:92vw;box-shadow:0 20px 60px rgba(15,23,42,0.2);">
+    <h2 style="color:#1F2937;font-size:18px;font-weight:700;margin:0 0 5px;">&#x1F511; PIN সেট করুন</h2>
+    <p style="color:#6B7280;font-size:12px;margin:0 0 18px;line-height:1.6">এই ডিভাইসে এরপর থেকে শুধু PIN দিলেই খুলবে — পাসওয়ার্ড লাগবে না। PIN শুধু এই ডিভাইসে থাকে।</p>
+    <input id="pinNew" type="password" inputmode="numeric" maxlength="8" placeholder="নতুন PIN (৪–৮ সংখ্যা)" autocomplete="new-password"
+      style="width:100%;box-sizing:border-box;background:#FFF;border:1px solid #E5E7EB;border-radius:8px;padding:11px 14px;font-size:14px;outline:none;margin-bottom:10px;font-family:var(--fm)" />
+    <input id="pinNew2" type="password" inputmode="numeric" maxlength="8" placeholder="আবার লিখুন" autocomplete="new-password"
+      onkeydown="if(event.key==='Enter')pinDoSet()"
+      style="width:100%;box-sizing:border-box;background:#FFF;border:1px solid #E5E7EB;border-radius:8px;padding:11px 14px;font-size:14px;outline:none;font-family:var(--fm)" />
+    <p id="pinSetError" style="color:#E30613;font-size:12.5px;margin:9px 0 0;min-height:17px;"></p>
+    <div style="display:flex;gap:8px;margin-top:12px">
+      <button onclick="pinDoSet()" style="flex:1;background:linear-gradient(135deg,#E30613,#B7050F);color:#fff;border:none;border-radius:8px;padding:12px;font-size:14px;font-weight:700;cursor:pointer">সেভ</button>
+      <button onclick="pinCloseSet()" style="background:#F3F4F6;color:#6B7280;border:1px solid #E5E7EB;border-radius:8px;padding:12px 16px;font-size:14px;cursor:pointer">বাতিল</button>
+    </div>
+    <div id="pinRemoveWrap" style="text-align:center;margin-top:12px;display:none">
+      <a href="javascript:void(0)" onclick="pinDoRemove()" style="color:#E30613;font-size:11.5px;text-decoration:underline;cursor:pointer">এই ডিভাইস থেকে PIN সরিয়ে দিন</a>
+    </div>
+  </div>
+</div>
+
 <div id="loginOverlay" style="position:fixed;inset:0;background:#F7F8FA;z-index:9999;display:flex;align-items:center;justify-content:center;">
   <div style="background:#FFFFFF;border:1px solid rgba(227,6,19,0.2);border-radius:16px;padding:40px;width:360px;max-width:90vw;box-shadow:0 20px 60px rgba(15,23,42,0.12);">
     <div style="text-align:center;margin-bottom:28px;">
@@ -16166,6 +16296,87 @@ function renderStockWASection(){
   var auth = firebase.auth();
   var db = firebase.firestore();
 
+  // ══ Build-72: PIN আনলক — UI সংযোগ ══
+  var _pinUnlocked = false;   // এই পেজ-লোডে একবার খুললে আর চাইবে না
+
+  function pinShowLock(){
+    var ov = document.getElementById('pinOverlay');
+    if(!ov) return;
+    var who = document.getElementById('pinWho');
+    var s = pinState();
+    if(who) who.textContent = s.email || '';
+    var err = document.getElementById('pinError'); if(err) err.textContent = '';
+    var inp = document.getElementById('pinInput');
+    if(inp){ inp.value = ''; }
+    ov.style.display = 'flex';
+    setTimeout(function(){ try{ inp && inp.focus(); }catch(e){} }, 60);
+  }
+  function pinHideLock(){
+    var ov = document.getElementById('pinOverlay');
+    if(ov) ov.style.display = 'none';
+  }
+  window.pinDoUnlock = async function(){
+    var inp = document.getElementById('pinInput');
+    var err = document.getElementById('pinError');
+    var btn = document.getElementById('pinUnlockBtn');
+    var pin = inp ? inp.value : '';
+    if(!pin){ if(err) err.textContent = 'PIN দিন'; return; }
+    if(btn){ btn.disabled = true; btn.textContent = '⏳ যাচাই হচ্ছে...'; }
+    var r = await pinVerify(pin);
+    if(btn){ btn.disabled = false; btn.innerHTML = '\u{1F513} আনলক'; }
+    if(r.ok){
+      _pinUnlocked = true;
+      if(inp) inp.value = '';
+      pinHideLock();
+      return;
+    }
+    if(inp) inp.value = '';
+    if(err) err.textContent = r.msg || 'ভুল PIN';
+    if(r.locked){ pinHideLock(); }   // signOut হয়ে গেছে — পুরো লগইন পর্দা আসবে
+  };
+  // PIN ভুলে গেলে: সেশন বাতিল করে পুরো লগইনে ফেরা
+  window.pinForgot = function(){
+    if(!confirm('PIN সরিয়ে Email ও Password দিয়ে ঢুকবেন?')) return;
+    pinClear();
+    _pinUnlocked = false;
+    pinHideLock();
+    try{ auth.signOut(); }catch(e){ console.warn('pinForgot signOut:', e); }
+  };
+  // ── PIN সেট করার পর্দা ──
+  window.pinOpenSet = function(){
+    var ov = document.getElementById('pinSetOverlay');
+    if(!ov) return;
+    var a = document.getElementById('pinNew'), b = document.getElementById('pinNew2');
+    if(a) a.value = ''; if(b) b.value = '';
+    var e = document.getElementById('pinSetError'); if(e) e.textContent = '';
+    var rw = document.getElementById('pinRemoveWrap');
+    if(rw) rw.style.display = pinIsSet() ? 'block' : 'none';
+    ov.style.display = 'flex';
+    setTimeout(function(){ try{ a && a.focus(); }catch(err){} }, 60);
+  };
+  window.pinCloseSet = function(){
+    var ov = document.getElementById('pinSetOverlay');
+    if(ov) ov.style.display = 'none';
+  };
+  window.pinDoSet = async function(){
+    var a = document.getElementById('pinNew'), b = document.getElementById('pinNew2');
+    var e = document.getElementById('pinSetError');
+    var p1 = a ? a.value : '', p2 = b ? b.value : '';
+    if(p1 !== p2){ if(e) e.textContent = 'দুইটা PIN মিলছে না'; return; }
+    var r = await pinSet(p1);
+    if(!r.ok){ if(e) e.textContent = r.msg || 'সেট করা গেল না'; return; }
+    if(a) a.value = ''; if(b) b.value = '';
+    _pinUnlocked = true;
+    pinCloseSet();
+    try{ notify('\u{1F511} PIN সেট হয়েছে — এই ডিভাইসে এরপর শুধু PIN লাগবে'); }catch(err){}
+  };
+  window.pinDoRemove = function(){
+    if(!confirm('এই ডিভাইস থেকে PIN সরিয়ে দেবেন? এরপর প্রতিবার Email ও Password লাগবে।')) return;
+    pinClear();
+    pinCloseSet();
+    try{ notify('\u{1F510} PIN সরানো হয়েছে'); }catch(err){}
+  };
+
   // Login function
   window.doLogin = function() {
     var email = document.getElementById('loginEmail').value.trim();
@@ -16180,6 +16391,10 @@ function renderStockWASection(){
     auth.setPersistence(_p)
       .catch(function(e){ console.warn('setPersistence:', e); })
       .then(function(){ return auth.signInWithEmailAndPassword(email, pass); })
+      .then(function(){
+        _pinUnlocked = true;                 // এইমাত্র পাসওয়ার্ড দিয়ে ঢুকেছেন
+        if(!pinIsSet()) setTimeout(function(){ try{ pinOpenSet(); }catch(e){} }, 900);
+      })
       .catch(function(e) {
         btn.textContent = '\uD83D\uDD10 Login'; btn.disabled = false;
         if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
@@ -16199,7 +16414,13 @@ function renderStockWASection(){
   });
 
   // Logout
-  window.doLogout = function() { auth.signOut().then(function(){ try{ ctgRenderSessionBadge(); }catch(e){} }); };
+  window.doLogout = function() {
+    _pinUnlocked = false;
+    auth.signOut().then(function(){
+      try{ ctgRenderSessionBadge(); }catch(e){ console.warn('badge:', e); }
+      try{ pinHideLock(); var _pb=document.getElementById('pinBtn'); if(_pb) _pb.style.display='none'; }catch(e){ console.warn('pin ui:', e); }
+    });
+  };
 
   // Apply role UI
   function applyRoleUI(role) {
@@ -16293,7 +16514,13 @@ function renderStockWASection(){
       // Build-71: ব্রাউজারকে বলি এই সাইটের ডেটা নিজে থেকে মুছো না।
       // না বললে refresh token (IndexedDB) যেকোনো সময় উধাও → বারবার লগইন।
       try{ ctgRequestPersistentStorage(false); }catch(e){ console.warn('persist:', e); }
-      try{ ctgRenderSessionBadge(); }catch(e){}
+      try{ ctgRenderSessionBadge(); }catch(e){ console.warn('badge:', e); }
+      // Build-72: সেশন আছে, এই ডিভাইসে PIN সেট — তাহলে শুধু PIN চাইব
+      try{
+        var _pb = document.getElementById('pinBtn');
+        if(_pb) _pb.style.display = 'flex';
+        if(pinIsSet() && !_pinUnlocked) pinShowLock(); else pinHideLock();
+      }catch(e){ console.warn('pin lock:', e); }
       db.collection('users').doc(user.uid).get().then(function(doc) {
         var role = (doc.exists && doc.data().role) ? doc.data().role : 'staff';
         applyRoleUI(role);
@@ -16301,6 +16528,7 @@ function renderStockWASection(){
     } else {
       if (overlay) overlay.style.display = 'flex';
       if (logoutBtn) logoutBtn.style.display = 'none';
+      try{ pinHideLock(); var _pb2=document.getElementById('pinBtn'); if(_pb2) _pb2.style.display='none'; }catch(e){ console.warn('pin ui:', e); }
     }
   });
 })();
