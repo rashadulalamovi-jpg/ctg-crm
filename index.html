@@ -3789,8 +3789,39 @@ function lastOrderBadge(c){
   return '<span class="badge lo-none">\u2014 complete order \u09A8\u09C7\u0987</span>';
 }
 
+var _pipeWaitTimer = null;
+// Build-74: "ডেটা এখনো আসেনি" আর "ডেটা নেই" — দুইটা আলাদা অবস্থা। আগে দুটোই
+// "খালি" লেখা হতো, ফলে নতুন ডিভাইসে cloud আসার আগে মনে হতো সব মুছে গেছে।
+function pipeDataPending(){
+  var noLocal = !(typeof db !== 'undefined' && db.customers && db.customers.length);
+  var cloudPending = (typeof _cloudCustomersSeen === 'undefined') || !_cloudCustomersSeen;
+  return noLocal && cloudPending;
+}
+function renderPipeWaiting(board){
+  var waited = Math.round((Date.now() - _appStartedAt)/1000);
+  var slow = waited > 20;
+  board.innerHTML =
+    '<div style="grid-column:1/-1;padding:46px 24px;text-align:center">'
+    + '<div style="font-size:34px;margin-bottom:10px">' + (slow ? '\u26A0\uFE0F' : '\u23F3') + '</div>'
+    + '<div style="font-family:var(--fd);font-size:16px;font-weight:800;color:var(--text);margin-bottom:6px">'
+    + (slow ? 'ক্লাউড থেকে ডেটা আসছে না' : 'ক্লাউড থেকে ডেটা আসছে...') + '</div>'
+    + '<div style="font-size:12px;color:var(--text2);line-height:1.9;max-width:430px;margin:0 auto">'
+    + 'এই ডিভাইসে এখনো কোনো কপি নেই, তাই ক্লাউড থেকে আনা হচ্ছে।<br>'
+    + '<b>আপনার ডেটা মুছে যায়নি</b> — শুধু এখনো এসে পৌঁছায়নি।'
+    + (slow ? '<br><br>' + waited + ' সেকেন্ড ধরে চেষ্টা চলছে। নেট সংযোগ দেখুন, অথবা নিচে চাপুন।' : '')
+    + '</div>'
+    + (slow ? '<button class="btn btn-r" style="margin-top:16px;font-size:11px" onclick="retryCloudNow()">\u{1F504} আবার চেষ্টা করুন</button>' : '')
+    + '</div>';
+  if(!_pipeWaitTimer){
+    _pipeWaitTimer = setInterval(function(){
+      try{ renderPipeline(); }catch(e){ console.warn('pipe wait:', e); }
+    }, 3000);
+  }
+}
 function renderPipeline(){
   const board = document.getElementById('pipelineBoard'); if(!board) return;
+  if(pipeDataPending()){ renderPipeWaiting(board); return; }
+  if(_pipeWaitTimer){ clearInterval(_pipeWaitTimer); _pipeWaitTimer = null; }
   checkInactive();
   const q = ((document.getElementById('pipeSearch')||{}).value||'').toLowerCase();
   let html = '';
