@@ -380,6 +380,7 @@ body{max-width:100vw;overflow-x:hidden!important}
   <button class="btn btn-o" onclick="loadFromFirebase()" style="font-size:8px;padding:3px 10px">&#x2193; Firebase</button>
   <button class="btn btn-o" onclick="syncToFirebase()" style="font-size:8px;padding:3px 10px">&#x2191; Sync</button>
   <button class="btn btn-o" onclick="exportJSON()" style="font-size:8px;padding:3px 10px">&#x1F4BE; Backup</button>
+  <button class="btn btn-o" onclick="downloadAIBrief()" style="font-size:8px;padding:3px 10px;border-color:rgba(16,185,129,.5);color:var(--green)" title="ChatGPT/Claude-কে দেওয়ার জন্য ছোট Markdown ফাইল — লগইন লাগবে না">&#x1F916; AI Brief</button>
   <button class="btn btn-o" onclick="cleanDuplicateCloudBatches()" style="font-size:8px;padding:3px 10px" title="cloud-এ একই batch দুইবার থাকলে পরিষ্কার করুন">&#x1F9F9; Dup Fix</button>
   <button class="btn btn-o" onclick="migrateInvoicesToCollection()" style="font-size:8px;padding:3px 10px" title="প্রতিটি invoice আলাদা ডকুমেন্টে সরানো হবে — একবারই চাপতে হয়">&#x1F4E6; Invoice Split</button>
   <button class="btn btn-o" id="cloudFixBtn" onclick="retryCloudNow()" style="font-size:8px;padding:3px 10px" title="Cloud-এ লেখা আটকে গেলে এখানে কারণ দেখাবে ও আবার পাঠাবে">&#x1F501; Cloud</button>
@@ -3108,6 +3109,266 @@ function checkLocalStorageRoom(){
   return kb;
 }
 
+// ══════════════════════════════════════════════════════════════
+// Build-73 — 🤖 AI Brief
+// ChatGPT/Claude-কে CRM-এ লগইন করানোর দরকার নেই। এক ক্লিকে একটা ছোট
+// Markdown ফাইল নামবে, সেটা attach করলেই AI পুরো ব্যবসা বুঝতে পারবে।
+// কোনো পাসওয়ার্ড কোথাও যায় না। ফোন/ঠিকানা ইচ্ছে করেই বাদ — বিশ্লেষণে
+// লাগে না, আর কাস্টমারের ব্যক্তিগত তথ্য বাইরে পাঠানোর দরকার নেই।
+// ══════════════════════════════════════════════════════════════
+function abMonthsBack(n){
+  var out = [], d = new Date(); d.setDate(1);
+  for(var i=0;i<n;i++){
+    out.push(d.getFullYear() + '-' + ('0'+(d.getMonth()+1)).slice(-2));
+    d.setMonth(d.getMonth()-1);
+  }
+  return out;
+}
+function abNum(n){ return Math.round(n||0).toLocaleString('en-IN'); }
+function abRow(cells){ return '| ' + cells.join(' | ') + ' |'; }
+function abHead(cells, align){
+  return abRow(cells) + '\n' + abRow(cells.map(function(_,i){
+    return (align && align[i]==='r') ? '---:' : '---'; }));
+}
+// এক মাসের সব হিসাব — invoice-এর নিজের purchasePrice ধরে, model-গড় নয়
+function abMonth(ym){
+  var o = {cust:{}, inv:0, pcs:0, rev:0, cogs:0, ret:0, retVal:0, paid:0, amt:0, payD:0, payA:0};
+  (db.customers||[]).forEach(function(c){
+    (c.invoices||[]).forEach(function(v){
+      if(String(v.date||'').slice(0,7) !== ym) return;
+      o.inv++; o.amt += (v.amt||0);
+      o.cust[c.name] = (o.cust[c.name]||0);
+      (v.payments||[]).forEach(function(p){
+        var a = (p.amount||p.amt||0); o.paid += a;
+        if(p.date && v.date){
+          var dd = (new Date(p.date) - new Date(v.date))/86400000;
+          if(dd>=0 && dd<400){ o.payD += a*dd; o.payA += a; }
+        }
+      });
+      (v.items||[]).forEach(function(it){
+        var q = it.qty||0;
+        o.pcs += q; o.cust[c.name] += q;
+        o.rev += q*(it.price||0); o.cogs += q*(it.purchasePrice||0);
+      });
+      (v.returns||[]).forEach(function(r){
+        o.ret += (r.qty||0); o.retVal += (r.salesDeducted||r.refundAmt||0);
+      });
+    });
+  });
+  var names = Object.keys(o.cust).sort(function(a,b){ return o.cust[b]-o.cust[a]; });
+  var gp = o.rev - o.cogs;
+  return {ym:ym, active:names.length, inv:o.inv, pcs:o.pcs, rev:o.rev, cogs:o.cogs, gp:gp,
+    roi: o.cogs ? gp/o.cogs*100 : 0,
+    perPc: o.pcs ? gp/o.pcs : 0,
+    freq: names.length ? o.inv/names.length : 0,
+    size: o.inv ? o.pcs/o.inv : 0,
+    ret:o.ret, retPct: o.pcs ? o.ret/o.pcs*100 : 0,
+    collPct: o.amt ? o.paid/o.amt*100 : 0,
+    payDays: o.payA ? o.payD/o.payA : null,
+    top1: names[0]||'—', top1Pct: o.pcs ? Math.round(o.cust[names[0]]/o.pcs*100) : 0,
+    byCust: o.cust, names: names};
+}
+function buildAIBrief(){
+  var months = abMonthsBack(6);
+  var cur = months[0];
+  var L = [];
+  L.push('# CTG Click Shop — Business Brief');
+  L.push('');
+  L.push('তৈরি: ' + TODAY + ' · উৎস: CTG CRM (সরাসরি রপ্তানি)');
+  L.push('মুদ্রা সর্বত্র BDT (৳)। ফোন, ঠিকানা ও ই-মেইল ইচ্ছাকৃতভাবে বাদ দেওয়া হয়েছে।');
+  L.push('');
+  L.push('## ব্যবসার নিয়ম (বিশ্লেষণে এগুলো মানতে হবে)');
+  L.push('- ROI: সর্বনিম্ন ১০%, লক্ষ্য ১৫–২০%');
+  L.push('- প্রতি পিস নিট লাভ: ৳২,৫০০–৳৩,৫০০');
+  L.push('- Return: ≤ ৫%');
+  L.push('- লক্ষ্য: মাসে ১,০০০ pcs');
+  L.push('- মডেল: দুবাই থেকে reconditioned laptop আমদানি → বাংলাদেশে পাইকারি');
+  L.push('');
+
+  // ── ১) মাসিক KPI ──
+  var ms = months.map(abMonth).filter(function(m){ return m.inv > 0; });
+  L.push('## ১. মাসিক KPI (সাম্প্রতিক ৬ মাস)');
+  L.push('');
+  L.push(abHead(['মাস','Active','Invoice','Qty','Order Size','Freq','Revenue','COGS','ROI%','৳/pc','Return%','আদায়%','পেমেন্ট দিন','Top-1 নির্ভরতা'],
+                [,'r','r','r','r','r','r','r','r','r','r','r','r','r']));
+  ms.forEach(function(m){
+    L.push(abRow([m.ym, m.active, m.inv, m.pcs, m.size.toFixed(2), m.freq.toFixed(2),
+      abNum(m.rev), abNum(m.cogs), m.roi.toFixed(2)+'%', abNum(m.perPc),
+      m.retPct.toFixed(2)+'%', Math.round(m.collPct)+'%',
+      m.payDays===null?'—':m.payDays.toFixed(1), m.top1Pct+'% ('+m.top1+')']));
+  });
+  L.push('');
+
+  // ── ২) চলতি মাসের কাস্টমার বোর্ড ──
+  var c0 = ms[0];
+  if(c0){
+    L.push('## ২. Customer Board — ' + c0.ym);
+    L.push('');
+    L.push(abHead(['কাস্টমার','Invoice','Qty','Order Size','গত মাস Qty','ROI%','৳/pc','Return','শেষ অর্ডার (দিন)','পেমেন্ট দিন'],
+                  [,'r','r','r','r','r','r','r','r','r']));
+    var prev = ms[1] ? ms[1].byCust : {};
+    c0.names.forEach(function(n){
+      var c = (db.customers||[]).find(function(x){ return x.name===n; }) || {};
+      var inv=0,pcs=0,rev=0,cogs=0,ret=0,last='',payD=0,payA=0;
+      (c.invoices||[]).forEach(function(v){
+        if(String(v.date||'').slice(0,7)!==c0.ym) return;
+        inv++; if(v.date>last) last=v.date;
+        (v.payments||[]).forEach(function(p){ var a=(p.amount||p.amt||0);
+          if(p.date&&v.date){ var dd=(new Date(p.date)-new Date(v.date))/86400000;
+            if(dd>=0&&dd<400){ payD+=a*dd; payA+=a; } } });
+        (v.items||[]).forEach(function(it){ var q=it.qty||0; pcs+=q;
+          rev+=q*(it.price||0); cogs+=q*(it.purchasePrice||0); });
+        (v.returns||[]).forEach(function(r){ ret+=(r.qty||0); });
+      });
+      var gp=rev-cogs;
+      L.push(abRow([n, inv, pcs, (inv?(pcs/inv).toFixed(1):'0'), (prev[n]||0),
+        (cogs?(gp/cogs*100).toFixed(1):'0')+'%', abNum(pcs?gp/pcs:0),
+        ret||'—', (last?getAge(last):'—'), (payA?(payD/payA).toFixed(1):'—')]));
+    });
+    L.push('');
+  }
+
+  // ── ৩) নিষ্ক্রিয় কাস্টমার ──
+  var lapsed = [];
+  (db.customers||[]).forEach(function(c){
+    var tot=0, last='';
+    (c.invoices||[]).forEach(function(v){
+      var d=String(v.date||''); if(!d) return;
+      if(d>last) last=d;
+      (v.items||[]).forEach(function(it){ tot+=(it.qty||0); });
+    });
+    if(tot>0 && last && (!c0 || !c0.byCust[c.name])) lapsed.push({n:c.name, tot:tot, last:last, q:getAge(last)});
+  });
+  lapsed.sort(function(a,b){ return b.tot-a.tot; });
+  if(lapsed.length){
+    L.push('## ৩. নিষ্ক্রিয় কাস্টমার (চলতি মাসে কেনেনি)');
+    L.push('');
+    L.push(abHead(['কাস্টমার','মোট কিনেছে (pcs)','শেষ অর্ডার','কত দিন চুপ'], [,'r',,'r']));
+    lapsed.slice(0,25).forEach(function(l){ L.push(abRow([l.n, l.tot, l.last, l.q])); });
+    L.push('');
+  }
+
+  // ── ৪) মডেল পারফরম্যান্স ──
+  var M = {};
+  (db.customers||[]).forEach(function(c){
+    (c.invoices||[]).forEach(function(v){
+      (v.items||[]).forEach(function(it){
+        var k = String(it.model||'').trim(); if(!k) return;
+        var m = M[k] = M[k] || {qty:0, rev:0, cogs:0, ret:0};
+        var q = it.qty||0; m.qty+=q; m.rev+=q*(it.price||0); m.cogs+=q*(it.purchasePrice||0);
+      });
+      (v.returns||[]).forEach(function(r){
+        var k = String(r.model||'').trim(); if(!k) return;
+        (M[k] = M[k] || {qty:0, rev:0, cogs:0, ret:0}).ret += (r.qty||0);
+      });
+    });
+  });
+  var mk = Object.keys(M).sort(function(a,b){ return M[b].qty-M[a].qty; });
+  L.push('## ৪. Model পারফরম্যান্স (সর্বকালীন, বিক্রি অনুসারে)');
+  L.push('');
+  L.push(abHead(['Model','বিক্রি (pcs)','Revenue','ROI%','৳/pc','Return','Return%'], [,'r','r','r','r','r','r']));
+  mk.slice(0,25).forEach(function(k){
+    var m=M[k], gp=m.rev-m.cogs;
+    L.push(abRow([k, m.qty, abNum(m.rev), (m.cogs?(gp/m.cogs*100).toFixed(1):'0')+'%',
+      abNum(m.qty?gp/m.qty:0), m.ret||'—', (m.qty?(m.ret/m.qty*100).toFixed(1):'0')+'%']));
+  });
+  L.push('');
+
+  // ── ৫) স্টক ──
+  try{
+    var fifo = computeBatchFifoSold();
+    var open=0, val=0, buckets={'0-30':0,'31-60':0,'61-90':0,'90+':0}, rows=[];
+    (stockDB.batches||[]).forEach(function(b){
+      var a = sellableAvail(b, fifo); if(a<=0) return;
+      var age = getAge(b.entryDate);
+      open += a; val += a*(b.costPerPc||0);
+      if(age<=30) buckets['0-30']+=a; else if(age<=60) buckets['31-60']+=a;
+      else if(age<=90) buckets['61-90']+=a; else buckets['90+']+=a;
+      rows.push({m:b.model, a:a, age:age, c:b.costPerPc||0});
+    });
+    rows.sort(function(x,y){ return y.age-x.age; });
+    L.push('## ৫. স্টক');
+    L.push('');
+    L.push('- খোলা স্টক: **' + open + ' pcs**, মূল্য **৳' + abNum(val) + '**');
+    L.push('- বয়স: ০–৩০ দিন ' + buckets['0-30'] + ' · ৩১–৬০ ' + buckets['31-60']
+         + ' · ৬১–৯০ ' + buckets['61-90'] + ' · ৯০+ **' + buckets['90+'] + '**');
+    L.push('');
+    if(rows.length){
+      L.push(abHead(['Model','Qty','বয়স (দিন)','কেনা দাম/pc','আটকে থাকা পুঁজি'], [,'r','r','r','r']));
+      rows.slice(0,20).forEach(function(r){
+        L.push(abRow([r.m, r.a, r.age, abNum(r.c), abNum(r.a*r.c)]));
+      });
+      L.push('');
+    }
+  }catch(e){ console.warn('brief stock:', e); L.push('_স্টক অংশ তৈরি করা গেল না_'); L.push(''); }
+
+  // ── ৬) খরচ ──
+  try{
+    var E = {};
+    (expDB.expenses||[]).forEach(function(e){
+      var m = String(e.date||'?').slice(0,7);
+      var o = E[m] = E[m] || {n:0, office:0, retfix:0, personal:0, tot:0};
+      var a = e.amount||0; o.n++; o.tot += a;
+      if(e.expenseType==='return_fix') o.retfix += a;
+      else if(e.expenseType==='personal') o.personal += a;
+      else o.office += a;
+    });
+    var ek = Object.keys(E).sort().reverse().slice(0,6);
+    if(ek.length){
+      L.push('## ৬. খরচ (সাম্প্রতিক ৬ মাস)');
+      L.push('');
+      L.push(abHead(['মাস','এন্ট্রি','Office','Return Fix','Personal','মোট'], [,'r','r','r','r','r']));
+      ek.forEach(function(m){ var o=E[m];
+        L.push(abRow([m, o.n, abNum(o.office), abNum(o.retfix), abNum(o.personal), abNum(o.tot)])); });
+      L.push('');
+    }
+  }catch(e){ console.warn('brief expense:', e); }
+
+  // ── ৭) বকেয়া ──
+  try{
+    var due = [];
+    // CRM-এর AR ইঞ্জিন যেভাবে গোনে ঠিক সেভাবেই — items-এর যোগফল আর
+    // p.amount। দুই জায়গায় দুই হিসাব হলে brief আর dashboard মিলবে না।
+    (db.customers||[]).forEach(function(c){
+      var d = 0;
+      (c.invoices||[]).forEach(function(v){
+        var iA = (v.items||[]).reduce(function(a,x){ return a + (x.qty||0)*(x.price||0); }, 0);
+        var iP = (v.payments||[]).reduce(function(a,p){ return a + (p.amount||p.amt||0); }, 0);
+        d += Math.max(0, iA - iP);
+      });
+      if(d > 0) due.push({n:c.name, d:d});
+    });
+    due.sort(function(a,b){ return b.d-a.d; });
+    if(due.length){
+      L.push('## ৭. বকেয়া');
+      L.push('');
+      L.push(abHead(['কাস্টমার','বকেয়া (৳)'], [,'r']));
+      due.slice(0,20).forEach(function(x){ L.push(abRow([x.n, abNum(x.d)])); });
+      L.push('');
+      L.push('মোট বকেয়া: **৳' + abNum(due.reduce(function(a,x){ return a+x.d; },0)) + '**');
+      L.push('');
+    }
+  }catch(e){ console.warn('brief due:', e); }
+
+  L.push('---');
+  L.push('_এই ফাইলে কোনো পাসওয়ার্ড বা লগইন তথ্য নেই।_');
+  return L.join('\n');
+}
+function downloadAIBrief(){
+  var md;
+  try{ md = buildAIBrief(); }
+  catch(e){ console.warn('buildAIBrief:', e);
+    try{ notify('❌ Brief তৈরি করা গেল না — console দেখুন'); }catch(e2){}
+    return; }
+  var blob = new Blob([md], {type:'text/markdown;charset=utf-8'});
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'ctg_ai_brief_' + TODAY + '.md';
+  document.body.appendChild(a); a.click();
+  setTimeout(function(){ try{ URL.revokeObjectURL(a.href); a.remove(); }catch(e){} }, 1000);
+  try{ notify('\u{1F916} AI Brief নামছে (' + Math.round(md.length/1024) + ' KB) — ChatGPT বা Claude-এ attach করুন'); }catch(e){}
+}
+
 function exportJSON(){
   // Build-62: crm/stock/bizImages ছাড়াও Expense, Assets, Priority, Learning,
   // Life, Strategy Hub — ctg* সব কী নিজে থেকেই ধরা পড়ে, তাই কিছু বাদ যায় না।
@@ -3680,7 +3941,7 @@ function cgbCollect(ym, maxDay){
       if(maxDay && (parseInt(d.slice(8,10),10)||1) > maxDay) return;
       o.inv++; if(d > o.last) o.last = d; o.amt += (v.amt||0);
       (v.payments||[]).forEach(function(p){
-        var a = (p.amt||p.amount||0); o.paid += a;
+        var a = (p.amount||p.amt||0); o.paid += a;
         if(p.date && d){
           var dd = (new Date(p.date) - new Date(d)) / 86400000;
           if(dd >= 0 && dd < 400){ o.payD += a*dd; o.payA += a; }
