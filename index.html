@@ -2606,14 +2606,17 @@ function startRealtimeSync(){
     // Build-45: লোকালে এমন কাজ জমে থাকতে পারে যা এখনো cloud-এ যায়নি।
     // সেটি থাকলে cloud কপি দিয়ে চাপা দেওয়া যাবে না — আগে জমা কাজটা পাঠাতে হবে।
     // shrink guard পাহারায় আছে, তাই পুরনো কপি দিয়ে নতুন ইনভয়েস মোছার ঝুঁকি নেই।
+    // Build-75: আগে এখানে snapshot প্রয়োগ না করেই return করা হতো। কিন্তু
+    // Firestore পরের snapshot পাঠায় শুধু cloud-এ কিছু বদলালে — তাই নতুন
+    // ডিভাইসে (যেখানে লোকাল কপি নেই) pipeline চিরতরে ফাঁকা থেকে যেত।
+    // নিচের mergeKeepLocalInvoices লোকাল-only ইনভয়েস রক্ষা করে, আর
+    // syncToFirebase-এর shrink guard কমে যাওয়া আটকায় — তাই snapshot
+    // প্রয়োগ করে তারপর জমা কাজ পাঠানোই নিরাপদ ও সঠিক।
+    var _flushQueued = false;
     if(_pendingSync){
       _pendingSync = false;
-      console.warn('flushing queued sync before applying cloud snapshot');
-      showSync('\u{1F4E4} \u099C\u09AE\u09BE \u0995\u09BE\u099C \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u099A\u09CD\u099B\u09C7...');
-      saveDB();
-      syncToFirebase();
-      refreshCloudAlarm();
-      return;                                // এই snapshot প্রয়োগ করা হলো না
+      _flushQueued = true;
+      console.warn('queued sync will be flushed after applying cloud snapshot');
     }
 
     // Build-59: cloud কপিতে যে invoice নেই অথচ এই ডিভাইসে আছে, সেটি রক্ষা করা হয়।
@@ -2634,6 +2637,11 @@ function startRealtimeSync(){
       });
     }
     takeDailySnapshot();
+    if(_flushQueued){
+      showSync('\u{1F4E4} \u099C\u09AE\u09BE \u0995\u09BE\u099C \u09AA\u09BE\u09A0\u09BE\u09A8\u09CB \u09B9\u099A\u09CD\u099B\u09C7...');
+      saveDB();
+      try{ syncToFirebase(); }catch(e){ console.warn('flush queued sync:', e); }
+    }
     refreshCloudAlarm();
     runActivityBacklinkOnce();   // Build-43: cloud ডেটা আসার পরও বাঁধা হয়
     // reload intel
