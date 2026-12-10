@@ -1,5 +1,5 @@
 // CTG Click Shop CRM — Service Worker
-var CACHE='ctg-crm-v8',INDEX_KEY='./index.html',SHELL=['./index.html','./manifest.json','./ctg_strategy_hub.js','./public_stock_sync.js?v=6'];
+var CACHE='ctg-crm-v9',INDEX_KEY='./index.html',SHELL=['./index.html','./manifest.json','./ctg_strategy_hub.js','./public_stock_sync.js?v=6'];
 self.addEventListener('install',function(e){self.skipWaiting();e.waitUntil(caches.open(CACHE).then(function(c){return Promise.all(SHELL.map(function(u){return c.add(new Request(u,{cache:'reload'})).catch(function(){});}));}));});
 self.addEventListener('activate',function(e){e.waitUntil(caches.keys().then(function(keys){return Promise.all(keys.map(function(k){return k===CACHE?null:caches.delete(k);}));}).then(function(){return self.clients.claim();}));});
 self.addEventListener('message',function(e){if(e.data&&e.data.type==='CTG_FORCE_UPDATE'){e.waitUntil(caches.keys().then(function(keys){return Promise.all(keys.map(function(k){return caches.delete(k);}));}).then(function(){return self.clients.matchAll().then(function(cl){cl.forEach(function(c){c.postMessage({type:'CTG_CACHE_CLEARED'});});});}));}});

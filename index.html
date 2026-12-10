@@ -1245,6 +1245,32 @@ var PIN_KEY      = 'ctg_pin_v1';
 var PIN_ITER     = 150000;   // PBKDF2 রাউন্ড — অনুমান করা ব্যয়বহুল করতে
 var PIN_MAX_FAIL = 5;        // এতবার ভুল হলে সেশন বাতিল, পুরো লগইন লাগবে
 
+var PIN_TRUST_KEY = 'ctg_pin_trust_v1';
+var PIN_TRUST_MS = 30 * 24 * 60 * 60 * 1000;
+
+function pinForgetTrust(){
+  try{ sessionStorage.removeItem(PIN_TRUST_KEY); }catch(e){}
+}
+function pinRememberTrust(user, state){
+  if(!user || user.isAnonymous || !state.salt || state.email !== user.email) return;
+  try{
+    sessionStorage.setItem(PIN_TRUST_KEY, JSON.stringify({
+      uid:user.uid, salt:state.salt, expiresAt:Date.now() + PIN_TRUST_MS
+    }));
+  }catch(e){}
+}
+function pinHasTrust(user, state){
+  try{
+    var trust = JSON.parse(sessionStorage.getItem(PIN_TRUST_KEY) || 'null');
+    var remaining = trust ? trust.expiresAt - Date.now() : 0;
+    if(user && !user.isAnonymous && state.hash && state.salt && state.email === user.email
+       && trust && trust.uid === user.uid && trust.salt === state.salt
+       && remaining > 0 && remaining <= PIN_TRUST_MS) return true;
+  }catch(e){}
+  pinForgetTrust();
+  return false;
+}
+
 function pinState(){
   try{ return JSON.parse(localStorage.getItem(PIN_KEY) || '{}') || {}; }
   catch(e){ return {}; }
@@ -1286,11 +1312,13 @@ async function pinSet(pin){
   try{
     var salt = pinNewSalt();
     var hash = await pinDigest(pin, salt, PIN_ITER);
+    pinForgetTrust();
     pinSave({salt:salt, hash:hash, iter:PIN_ITER, email:u.email, setAt:Date.now(), fails:0});
     return {ok:true};
   }catch(e){ console.warn('pinSet:', e); return {ok:false, msg:'এই ব্রাউজারে PIN সমর্থিত নয়'}; }
 }
 function pinClear(){
+  pinForgetTrust();
   try{ localStorage.removeItem(PIN_KEY); }catch(e){ console.warn('pin clear:', e); }
 }
 // ── PIN মেলানো ──
@@ -16536,6 +16564,9 @@ function renderStockWASection(){
       style="width:100%;box-sizing:border-box;text-align:center;letter-spacing:10px;font-size:24px;font-family:var(--fm);background:#FFFFFF;border:1px solid #E5E7EB;border-radius:10px;color:#1F2937;padding:13px;outline:none;"
       onfocus="this.style.borderColor='#E30613'" onblur="this.style.borderColor='#E5E7EB'"
       onkeydown="if(event.key==='Enter')pinDoUnlock()" />
+    <label style="display:flex;gap:8px;align-items:center;margin-top:12px;color:#374151;font-size:13px">
+      <input type="checkbox" id="pinRememberTab"> এই ট্যাবে ৩০ দিন আনলক মনে রাখুন
+    </label>
     <button id="pinUnlockBtn" onclick="pinDoUnlock()" style="width:100%;margin-top:16px;background:linear-gradient(135deg,#E30613,#B7050F);color:#fff;border:none;border-radius:8px;padding:13px;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 4px 15px rgba(227,6,19,0.3);">&#x1F513; আনলক</button>
     <p id="pinError" style="color:#E30613;font-size:12.5px;text-align:center;margin:10px 0 0;min-height:17px;"></p>
     <div style="text-align:center;margin-top:8px">
@@ -16608,6 +16639,8 @@ function renderStockWASection(){
     var err = document.getElementById('pinError'); if(err) err.textContent = '';
     var inp = document.getElementById('pinInput');
     if(inp){ inp.value = ''; }
+    var remember = document.getElementById('pinRememberTab');
+    if(remember) remember.checked = false;
     ov.style.display = 'flex';
     setTimeout(function(){ try{ inp && inp.focus(); }catch(e){} }, 60);
   }
@@ -16622,10 +16655,15 @@ function renderStockWASection(){
     var pin = inp ? inp.value : '';
     if(!pin){ if(err) err.textContent = 'PIN দিন'; return; }
     if(btn){ btn.disabled = true; btn.textContent = '⏳ যাচাই হচ্ছে...'; }
+    var user = auth.currentUser;
+    var state = pinState();
+    var remember = document.getElementById('pinRememberTab');
+    var shouldRemember = remember && remember.checked;
     var r = await pinVerify(pin);
     if(btn){ btn.disabled = false; btn.innerHTML = '\u{1F513} আনলক'; }
-    if(r.ok){
+    if(r.ok && user && auth.currentUser && user.uid === auth.currentUser.uid && state.salt === pinState().salt){
       _pinUnlocked = true;
+      if(shouldRemember) pinRememberTrust(user, state);
       if(inp) inp.value = '';
       pinHideLock();
       return;
@@ -16716,6 +16754,7 @@ function renderStockWASection(){
   // Logout
   window.doLogout = function() {
     _pinUnlocked = false;
+    pinForgetTrust();
     auth.signOut().then(function(){
       try{ ctgRenderSessionBadge(); }catch(e){ console.warn('badge:', e); }
       try{ pinHideLock(); var _pb=document.getElementById('pinBtn'); if(_pb) _pb.style.display='none'; }catch(e){ console.warn('pin ui:', e); }
@@ -16819,13 +16858,15 @@ function renderStockWASection(){
       try{
         var _pb = document.getElementById('pinBtn');
         if(_pb) _pb.style.display = 'flex';
-        if(pinIsSet() && !_pinUnlocked) pinShowLock(); else pinHideLock();
+        if(pinIsSet() && !_pinUnlocked && !pinHasTrust(user, pinState())) pinShowLock(); else pinHideLock();
       }catch(e){ console.warn('pin lock:', e); }
       db.collection('users').doc(user.uid).get().then(function(doc) {
         var role = (doc.exists && doc.data().role) ? doc.data().role : 'staff';
         applyRoleUI(role);
       }).catch(function() { applyRoleUI('staff'); });
     } else {
+      _pinUnlocked = false;
+      pinForgetTrust();
       if (overlay) overlay.style.display = 'flex';
       if (logoutBtn) logoutBtn.style.display = 'none';
       try{ pinHideLock(); var _pb2=document.getElementById('pinBtn'); if(_pb2) _pb2.style.display='none'; }catch(e){ console.warn('pin ui:', e); }
