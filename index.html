@@ -445,7 +445,7 @@ body{max-width:100vw;overflow-x:hidden!important}
       <div style="font-family:var(--fd);font-size:22px;font-weight:800">Customer Pipeline</div>
       <div style="font-size:11px;color:var(--text3);margin-top:3px">Stage progress &#183; Last Order badge &#183; Intelligence score</div>
     </div>
-    <input id="pipeSearch" type="search" name="ctg-pipe-filter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-form-type="other" aria-label="Customer filter" oninput="renderPipeline()" placeholder="&#x1F50D; Customer search..." style="width:200px;font-size:11px">
+    <input id="pipeSearch" type="search" name="ctg-pipe-filter" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-form-type="other" aria-label="Customer filter" readonly onfocus="this.removeAttribute('readonly')" onblur="this.setAttribute('readonly','')" oninput="renderPipeline()" placeholder="&#x1F50D; Customer search..." style="width:200px;font-size:11px;cursor:text">
   </div>
   <div class="pipeline" id="pipelineBoard"></div>
 </div>
@@ -3895,6 +3895,26 @@ function renderPipeWaiting(board){
     }, 3000);
   }
 }
+// Build-79: Chrome লগইন পর্দার পাশে থাকা ঘরে autocomplete="off" উপেক্ষা করে।
+// তাই দুইটা বাড়তি পাহারা: (ক) ঘরটা readonly — ক্লিক করলেই খোলে, Chrome
+// readonly ঘরে autofill করে না; (খ) তবু ভরে ফেললে Chrome ওই ঘরে নিজের
+// :-webkit-autofill চিহ্ন বসায় — সেটা দেখে চুপচাপ মুছে দেওয়া হয়।
+// মালিক নিজে টাইপ করলে ওই চিহ্ন থাকে না, তাই তাঁর লেখা কখনো মুছবে না।
+function pipeIsAutofilled(el){
+  if(!el || !el.value) return false;
+  try{ return el.matches(':-webkit-autofill'); }catch(e){ return false; }
+}
+function pipeGuardAutofill(){
+  var el = document.getElementById('pipeSearch');
+  if(!pipeIsAutofilled(el)) return false;
+  console.warn('pipeSearch autofill cleared:', el.value);
+  el.value = '';
+  try{ el.blur(); el.setAttribute('readonly',''); }catch(e){ console.warn('pipe guard blur:', e); }
+  try{ renderPipeline(); }catch(e){ console.warn('pipe guard render:', e); }
+  return true;
+}
+try{ setInterval(pipeGuardAutofill, 1000); }catch(e){ console.warn('pipe guard timer:', e); }
+
 function pipeClearSearch(){
   var el = document.getElementById('pipeSearch');
   if(el) el.value = '';
