@@ -1473,7 +1473,29 @@ function saveBizImgLocal(){
     try{ localStorage.setItem(BIZIMG_KEY, JSON.stringify(bizImgIndexOnly())); }catch(e2){}
   }
 }
-function saveDB(){ db._savedAt = Date.now(); localStorage.setItem(LS_KEY, JSON.stringify(db)); }
+// Build-76: শেষ রক্ষাকবচ। কোনো কোডপথ যদি db.customers শূন্য করে ফেলে,
+// সেই শূন্য তালিকা যেন localStorage-এ লেখা না হয় — আগের কপিটাই থাকুক।
+// একমাত্র ব্যতিক্রম: মালিক নিজে ইচ্ছে করে সব মুছলে allowEmptySave() ডাকে।
+var _allowEmptyDbSave = false;
+function allowEmptySaveOnce(){ _allowEmptyDbSave = true; }
+function saveDB(){
+  try{
+    if(!_allowEmptyDbSave && !(db.customers || []).length){
+      var prev = null;
+      try{ prev = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); }catch(e){ prev = null; }
+      if(prev && (prev.customers || []).length){
+        console.warn('saveDB BLOCKED: refusing to overwrite ' + prev.customers.length
+          + ' customers with an empty list');
+        try{ showOfflineAlarm(true, '\u09b6\u09c2\u09a8\u09cd\u09af \u09a4\u09be\u09b2\u09bf\u0995\u09be \u09b2\u09c7\u0996\u09be \u0986\u099f\u0995\u09be\u09a8\u09cb \u09b9\u09b2\u09cb \u2014 '
+          + prev.customers.length + '\u099c\u09a8 \u0995\u09be\u09b8\u09cd\u099f\u09ae\u09be\u09b0 \u09b0\u0995\u09cd\u09b7\u09be \u09aa\u09c7\u09af\u09bc\u09c7\u099b\u09c7'); }catch(e){}
+        return;
+      }
+    }
+  }catch(e){ console.warn('saveDB guard:', e); }
+  _allowEmptyDbSave = false;
+  db._savedAt = Date.now();
+  localStorage.setItem(LS_KEY, JSON.stringify(db));
+}
 function saveStock(){ localStorage.setItem(STOCK_KEY, JSON.stringify(stockDB)); }
 
 // ==== Build 49: Duplicate Batch Guard ====
@@ -2615,7 +2637,26 @@ function startRealtimeSync(){
 
   // ── Customers real-time listener ──
   const custUnsub = fsdb.collection('customers').onSnapshot(function(snap){
-    if(snap.empty){ _cloudCustomersSeen = true; db.customers = []; saveDB(); renderAll(); return; }
+    if(snap.empty){
+      _cloudCustomersSeen = true;
+      // Build-76: খালি snapshot কখনো লোকাল কাস্টমার মুছবে না।
+      // cloud write ব্যর্থ হলে onCloudWriteFailure() নিজেই disableNetwork() করে।
+      // তখন Firestore listener নিজের cache থেকে snapshot দেয় — cache ফাঁকা
+      // হলে snap.empty সত্য হয়, অথচ cloud-এ ডেটা অক্ষত। আগে ঠিক এখানেই
+      // সব কাস্টমার মুছে localStorage-এ লেখা হতো: "দেখানোর পর খালি হয়ে যায়"।
+      var _fromCache = !!(snap.metadata && snap.metadata.fromCache);
+      var _haveLocal = (db.customers || []).length;
+      if(_haveLocal || _fromCache){
+        console.warn('empty customers snapshot IGNORED — fromCache=' + _fromCache + ', local=' + _haveLocal);
+        try{
+          showOfflineAlarm(true, 'Cloud \u09a5\u09c7\u0995\u09c7 \u0996\u09be\u09b2\u09bf \u09a4\u09be\u09b2\u09bf\u0995\u09be \u098f\u09b8\u09c7\u099b\u09c7 \u2014 \u0986\u09aa\u09a8\u09be\u09b0 '
+            + _haveLocal + '\u099c\u09a8 \u0995\u09be\u09b8\u09cd\u099f\u09ae\u09be\u09b0 \u098f\u0996\u09be\u09a8\u09c7 \u0985\u0995\u09cd\u09b7\u09a4 \u0986\u099b\u09c7');
+        }catch(e){ console.warn('empty-snap alarm:', e); }
+        refreshCloudAlarm();
+        return;
+      }
+      db.customers = []; saveDB(); renderAll(); return;
+    }
     const custs = snap.docs.map(function(d){ return Object.assign({id: parseInt(d.id)||d.id}, d.data()); });
     var cloudList = custs.map(function(c){ return migrate(c); });
     // Build-61: সার্ভারে এখন ঠিক কী আছে তার ছাপ — এটাই ঠিক করে পরে কী লিখতে হবে
