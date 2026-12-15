@@ -16606,7 +16606,7 @@ function renderStockWASection(){
       onfocus="this.style.borderColor='#E30613'" onblur="this.style.borderColor='#E5E7EB'"
       onkeydown="if(event.key==='Enter')pinDoUnlock()" />
     <label style="display:flex;gap:8px;align-items:center;margin-top:12px;color:#374151;font-size:13px">
-      <input type="checkbox" id="pinRememberTab"> এই ট্যাবে ৩০ দিন আনলক মনে রাখুন
+      <input type="checkbox" id="pinRememberTab"> এই ট্যাব খোলা থাকা পর্যন্ত আর PIN চাইবে না<span style="color:#9CA3AF;font-size:11px"> (ট্যাব বন্ধ করলে আবার লাগবে)</span>
     </label>
     <button id="pinUnlockBtn" onclick="pinDoUnlock()" style="width:100%;margin-top:16px;background:linear-gradient(135deg,#E30613,#B7050F);color:#fff;border:none;border-radius:8px;padding:13px;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 4px 15px rgba(227,6,19,0.3);">&#x1F513; আনলক</button>
     <p id="pinError" style="color:#E30613;font-size:12.5px;text-align:center;margin:10px 0 0;min-height:17px;"></p>
